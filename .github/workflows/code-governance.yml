@@ -1,0 +1,110 @@
+name: Code Governance
+
+# Validates every PR against the central, private code-governance-validator.
+# Deterministic rules (Java version, no ORM) BLOCK the merge when they fail.
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: code-governance-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # The central (private) governance repo that holds the validator + policies.
+  VALIDATOR_REPO: maninderSinghCURE/code-governance-validator
+  VALIDATOR_REF: main                                   # pin to a tag/SHA in production
+  POLICIES_PATH: examples/policies/spring-microservice.yaml
+  PROFILE: spring-microservice
+
+jobs:
+  governance:
+    name: validate
+    runs-on: ubuntu-latest
+    steps:
+      # App under review at the workspace ROOT, so annotation paths match the PR diff.
+      - name: Check out the app under review
+        uses: actions/checkout@v5
+
+      # Private validator (source + central policies) into a subfolder.
+      # Needs VALIDATOR_TOKEN: a read-only token that can read the private validator repo.
+      - name: Check out the governance repo
+        uses: actions/checkout@v5
+        with:
+          repository: ${{ env.VALIDATOR_REPO }}
+          ref: ${{ env.VALIDATOR_REF }}
+          token: ${{ secrets.VALIDATOR_TOKEN }}
+          path: governance
+
+      - name: Set up Java 21 (Temurin)
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+
+      - name: Build the validator
+        working-directory: governance
+        run: mvn -B -q -pl validator-cli -am -DskipTests package
+
+      - name: Run governance validator
+        id: validate
+        continue-on-error: true   # never abort here — we always annotate + gate below
+        run: |
+          java -jar governance/validator-cli/target/validator.jar \
+            --repo . \
+            --policies "governance/${POLICIES_PATH}" \
+            --profile "${PROFILE}" \
+            --output report.json
+
+      - name: Publish inline annotations
+        if: always()
+        run: |
+          if [ ! -f report.json ]; then
+            echo "::error::Validator produced no report.json (it failed to run) — failing closed."
+            exit 0
+          fi
+          jq -r '
+            def enc: gsub("%";"%25") | gsub("\n";"%0A") | gsub("\r";"%0D");
+            .findings[]
+            | select(.outcome != "PASS")
+            | ((.location // "pom.xml") | sub("^\\./";"")) as $file
+            | (if .blockingFailure then "error" else "warning" end) as $lvl
+            | ( .policyName
+                + " — expected: " + (.expected // "n/a")
+                + " | actual: "   + (.actual   // "n/a")
+                + ( if ((.evidence // []) | length) > 0 then " | evidence: " + ((.evidence) | join("; ")) else "" end )
+                + ( if (.remediation // "") != "" then " | fix: " + .remediation else "" end )
+              | enc ) as $msg
+            | "::\($lvl) file=\($file),title=Code Governance \(.policyId)::\($msg)"
+          ' report.json
+
+      - name: Write job summary
+        if: always()
+        run: |
+          if [ -f report.json ]; then
+            {
+              echo "## Code Governance"
+              echo ""
+              echo "Profile: \`$(jq -r '.profile' report.json)\` · Blocked: **$(jq -r '.blocked' report.json)**"
+              echo ""
+              echo "| Policy | Outcome | Enforcement | Detail |"
+              echo "|---|---|---|---|"
+              jq -r '.findings[] | "| \(.policyId) | \(.outcome) | \(.enforcement) | \(.policyName)\(if .outcome=="PASS" then "" else " — " + (.actual // "") end) |"' report.json
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Enforce governance gate
+        if: always()
+        run: |
+          if [ ! -f report.json ]; then echo "No report — failing closed"; exit 1; fi
+          if [ "$(jq -r '.blocked' report.json)" = "true" ]; then
+            echo "::error::Code Governance FAILED — a blocking policy did not pass. See annotations + summary."
+            exit 1
+          fi
+          echo "Code Governance PASSED."
